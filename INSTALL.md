@@ -86,7 +86,7 @@ No `settings.json` changes are needed — the command path is stable across vers
 
 ## Requirements
 
-- Claude Code (Pro/Max subscription for rate-limit and extra-usage display)
+- Claude Code (Pro/Max subscription for rate-limit display)
 - `git` in `PATH`
 - macOS / Linux: `jq` and `curl`
 - Windows: PowerShell 5.1+ (default on Windows 10/11)

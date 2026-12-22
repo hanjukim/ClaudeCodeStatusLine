@@ -15,7 +15,6 @@ A custom status line for [Claude Code](https://claude.com/claude-code) that disp
 | **Tokens** | Used / total context window tokens (% used) |
 | **5h** | 5-hour rate limit usage percentage and reset time |
 | **7d** | 7-day rate limit usage percentage and reset time |
-| **Extra** | Extra usage credits spent / limit (if enabled) |
 | **Update** | Appears when a new version is available (checked every 24h) |
 
 Usage percentages are color-coded: green (<50%) → yellow (≥50%) → orange (≥70%) → red (≥90%).
@@ -46,14 +45,16 @@ No `settings.json` changes are needed — the path stays valid across versions.
 
 ## Requirements
 
-- Claude Code with OAuth authentication (Pro/Max subscription for rate-limit and extra-usage data)
+- Claude Code (5h and 7d limits appear only when Claude Code provides them, e.g. on a Pro/Max subscription)
 - `git` in `PATH`
 - macOS / Linux: `jq` and `curl`
 - Windows: PowerShell 5.1+ (default on Windows 10/11)
 
 ## Caching
 
-Usage data from the Anthropic API is cached for 60 seconds at `/tmp/claude/statusline-usage-cache-<hash>.json` (or `%TEMP%\claude\...` on Windows). Release checks are cached for 24 hours. Both caches are shared across concurrent Claude Code instances to avoid rate limits.
+Rate limits come from the JSON that Claude Code passes to the script. The script does not read OAuth credentials or call the Anthropic API.
+
+The Claude Code version is cached for 1 hour and release checks for 24 hours, in `/tmp/claude/` (or `%TEMP%\claude\` on Windows). Both caches are shared across concurrent Claude Code instances.
 
 ## Update Notifications
 

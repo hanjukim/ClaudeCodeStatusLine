@@ -1,7 +1,6 @@
 # Source: https://github.com/daniel3303/ClaudeCodeStatusLine
 
 $VERSION = "1.4.5"
-# Single line: Model (effort) | dir@branch | tokens (%used) | 5h @reset | 7d @reset | extra | CLI version
 
 # Read input from stdin
 $input = @($Input) -join "`n"
@@ -51,11 +50,6 @@ function Get-UsageColor([int]$pct) {
     elseif ($pct -ge 70) { return $orange }
     elseif ($pct -ge 50) { return $yellow }
     else { return $green }
-}
-
-# Null coalescing helper for PowerShell 5 compatibility (?? is PS7+ only)
-function Coalesce($value, $default) {
-    if ($null -ne $value) { return $value } else { return $default }
 }
 
 # Return $true if $a > $b using semantic versioning
@@ -189,42 +183,7 @@ if ($cwd) {
 $out += " ${dim}|${reset} "
 $out += "${orange}${usedTokens}/${totalTokens}${reset} ${dim}(${reset}${green}${pctUsed}%${reset}${dim})${reset}"
 
-# ===== OAuth token resolution =====
-function Get-OAuthToken {
-    # 1. Explicit env var override
-    if ($env:CLAUDE_CODE_OAUTH_TOKEN) {
-        return $env:CLAUDE_CODE_OAUTH_TOKEN
-    }
-
-    # 2. Windows Credential Manager (via cmdkey/CredentialManager)
-    try {
-        if (Get-Command "cmdkey.exe" -ErrorAction SilentlyContinue) {
-            # Try reading from Windows Credential Manager using PowerShell
-            $credPath = Join-Path $env:LOCALAPPDATA "Claude Code\credentials.json"
-            if (Test-Path $credPath) {
-                $creds = Get-Content $credPath -Raw | ConvertFrom-Json
-                $token = $creds.claudeAiOauth.accessToken
-                if ($token -and $token -ne "null") { return $token }
-            }
-        }
-    } catch {}
-
-    # 3. Credentials file (cross-platform fallback)
-    $credsFile = Join-Path $claudeConfigDir ".credentials.json"
-    if (Test-Path $credsFile) {
-        try {
-            $creds = Get-Content $credsFile -Raw | ConvertFrom-Json
-            $token = $creds.claudeAiOauth.accessToken
-            if ($token -and $token -ne "null") { return $token }
-        } catch {}
-    }
-
-    return $null
-}
-
 # ===== Usage limits =====
-# First, try to use rate_limits data provided directly by Claude Code in the JSON input.
-# This is the most reliable source — no OAuth token or API call required.
 $builtinFiveHourPct = $data.rate_limits.five_hour.used_percentage
 $builtinFiveHourReset = $data.rate_limits.five_hour.resets_at
 $builtinSevenDayPct = $data.rate_limits.seven_day.used_percentage
@@ -233,8 +192,8 @@ $builtinSevenDayReset = $data.rate_limits.seven_day.resets_at
 $useBuiltin = ($null -ne $builtinFiveHourPct) -or ($null -ne $builtinSevenDayPct)
 
 # When builtin values are all zero AND reset timestamps are missing, it likely indicates
-# an API failure on Claude's side — fall through to cached data instead of displaying
-# misleading 0%. Genuine zero responses (after a billing reset) still include valid
+# an API failure on Claude's side — hide the segment instead of displaying misleading 0%.
+# Genuine zero responses (after a billing reset) still include valid
 # resets_at timestamps, so we trust those.
 $effectiveBuiltin = $false
 if ($useBuiltin) {
@@ -252,76 +211,6 @@ if ($useBuiltin) {
     }
 }
 
-# Cache setup — used as primary source for API path, and as fallback when builtin reports zero
-$cacheDir = Join-Path $env:TEMP "claude"
-$cacheFile = Join-Path $cacheDir "statusline-usage-cache.json"
-$cacheMaxAge = 60  # seconds between API calls
-
-if (-not (Test-Path $cacheDir)) { New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null }
-
-$needsRefresh = $true
-$usageData = $null
-
-# Always load cache — available as fallback regardless of data source
-if (Test-Path $cacheFile) {
-    $cacheMtime = (Get-Item $cacheFile).LastWriteTime
-    $cacheAge = ((Get-Date) - $cacheMtime).TotalSeconds
-    if ($cacheAge -lt $cacheMaxAge) {
-        $needsRefresh = $false
-    }
-    $usageData = Get-Content $cacheFile -Raw
-}
-
-# Refresh API cache when stale — runs regardless of builtin rate_limits because
-# extra_usage is only exposed through the OAuth usage endpoint (not stdin JSON).
-# Throttled to cacheMaxAge and stampede-locked via touch for shared panes.
-if ($needsRefresh) {
-    # Touch cache immediately (stampede lock: prevent parallel instances from fetching simultaneously)
-    if (Test-Path $cacheFile) {
-        (Get-Item $cacheFile).LastWriteTime = Get-Date
-    } else {
-        New-Item -ItemType File -Path $cacheFile -Force | Out-Null
-    }
-    $token = Get-OAuthToken
-    if ($token) {
-        try {
-            $headers = @{
-                "Accept"         = "application/json"
-                "Content-Type"   = "application/json"
-                "Authorization"  = "Bearer $token"
-                "anthropic-beta" = "oauth-2025-04-20"
-                "User-Agent"     = "claude-code/2.1.34"
-            }
-            $response = Invoke-RestMethod -Uri "https://api.anthropic.com/api/oauth/usage" `
-                -Headers $headers -Method Get -TimeoutSec 10 -ErrorAction Stop
-            $usageData = $response | ConvertTo-Json -Depth 10
-            $usageData | Set-Content $cacheFile -Force
-        } catch {}
-    }
-    # Fall back to stale cache
-    if (-not $usageData -and (Test-Path $cacheFile)) {
-        $usageData = Get-Content $cacheFile -Raw
-    }
-    # Remove the stampede sentinel if the fetch failed to produce valid JSON —
-    # otherwise an empty cache file would suppress retries for a full cacheMaxAge window.
-    if ((Test-Path $cacheFile) -and ((Get-Item $cacheFile).Length -eq 0)) {
-        Remove-Item $cacheFile -Force -ErrorAction SilentlyContinue
-    }
-}
-
-# Format ISO reset time to compact local time
-function Format-ResetTime([string]$isoStr, [string]$style) {
-    if (-not $isoStr -or $isoStr -eq "null") { return $null }
-    try {
-        $dt = [DateTimeOffset]::Parse($isoStr).LocalDateTime
-        switch ($style) {
-            "time"     { return $dt.ToString("HH:mm") }
-            "datetime" { return $dt.ToString("ddd MMM d, HH:mm") }
-            default    { return $dt.ToString("MMM d") }
-        }
-    } catch { return $null }
-}
-
 # Format Unix epoch reset time to compact local time
 function Format-EpochResetTime([object]$epoch, [string]$style) {
     if ($null -eq $epoch -or "$epoch" -eq "null" -or "$epoch" -eq "") { return $null }
@@ -336,39 +225,6 @@ function Format-EpochResetTime([object]$epoch, [string]$style) {
 }
 
 $sep = " ${dim}|${reset} "
-
-# Render extra_usage segment from API usage data (not available via stdin rate_limits).
-# Returns the segment string (may be empty). No-op when data is missing or is_enabled is false.
-function Format-ExtraUsage($usage) {
-    if (-not $usage) { return "" }
-    try {
-        $enabled = $usage.extra_usage.is_enabled
-        if ($enabled -ne $true) { return "" }
-
-        $pct = [math]::Floor([double](Coalesce $usage.extra_usage.utilization 0))
-        $usedRaw = $usage.extra_usage.used_credits
-        $limitRaw = $usage.extra_usage.monthly_limit
-
-        if ($null -ne $usedRaw -and $null -ne $limitRaw) {
-            $used = "{0:F2}" -f ([double]$usedRaw / 100)
-            $limit = "{0:F2}" -f ([double]$limitRaw / 100)
-            $color = Get-UsageColor $pct
-            return "${sep}${white}extra${reset} ${color}`$${used}/`$${limit}${reset}"
-        } else {
-            return "${sep}${white}extra${reset} ${green}enabled${reset}"
-        }
-    } catch {
-        return ""
-    }
-}
-
-# Parse usage_data once (used by both branches below for extra_usage)
-$parsedUsage = $null
-if ($usageData) {
-    try {
-        $parsedUsage = if ($usageData -is [string]) { $usageData | ConvertFrom-Json } else { $usageData }
-    } catch {}
-}
 
 if ($effectiveBuiltin) {
     # ---- Use rate_limits data provided directly by Claude Code in JSON input ----
@@ -388,60 +244,6 @@ if ($effectiveBuiltin) {
         $sevenDayReset = Format-EpochResetTime $builtinSevenDayReset "datetime"
         if ($sevenDayReset) { $out += " ${dim}@${sevenDayReset}${reset}" }
     }
-
-    # Render extra_usage from API cache (stdin rate_limits doesn't expose it)
-    $out += Format-ExtraUsage $parsedUsage
-
-    # Cache builtin values so they're available as fallback when API is unavailable.
-    # Convert epoch resets_at to ISO 8601 for compatibility with the API-format cache parser.
-    # Use invariant culture to avoid locale-dependent decimal separators in JSON.
-    # Preserve extra_usage from prior API response so we don't clobber it.
-    $inv = [System.Globalization.CultureInfo]::InvariantCulture
-    $fhVal = if ($builtinFiveHourPct) { ([double]$builtinFiveHourPct).ToString($inv) } else { "0" }
-    $sdVal = if ($builtinSevenDayPct) { ([double]$builtinSevenDayPct).ToString($inv) } else { "0" }
-    $fhResetJson = "null"
-    if ($null -ne $builtinFiveHourReset -and "$builtinFiveHourReset" -ne "null" -and "$builtinFiveHourReset" -ne "0") {
-        try {
-            $fhResetJson = '"' + [DateTimeOffset]::FromUnixTimeSeconds([long]$builtinFiveHourReset).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") + '"'
-        } catch {}
-    }
-    $sdResetJson = "null"
-    if ($null -ne $builtinSevenDayReset -and "$builtinSevenDayReset" -ne "null" -and "$builtinSevenDayReset" -ne "0") {
-        try {
-            $sdResetJson = '"' + [DateTimeOffset]::FromUnixTimeSeconds([long]$builtinSevenDayReset).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") + '"'
-        } catch {}
-    }
-    $extraJson = "null"
-    if ($parsedUsage -and $parsedUsage.extra_usage) {
-        try {
-            $extraJson = $parsedUsage.extra_usage | ConvertTo-Json -Depth 5 -Compress
-        } catch {}
-    }
-    $fallbackJson = "{`"five_hour`":{`"utilization`":$fhVal,`"resets_at`":$fhResetJson},`"seven_day`":{`"utilization`":$sdVal,`"resets_at`":$sdResetJson},`"extra_usage`":$extraJson}"
-    $fallbackJson | Set-Content $cacheFile -Force
-} elseif ($parsedUsage) {
-    # ---- Fall back: API-fetched usage data ----
-    try {
-        # ---- 5-hour (current) ----
-        $fiveHourPct = [math]::Floor([double](Coalesce $parsedUsage.five_hour.utilization 0))
-        $fiveHourResetIso = $parsedUsage.five_hour.resets_at
-        $fiveHourReset = Format-ResetTime $fiveHourResetIso "time"
-        $fiveHourColor = Get-UsageColor $fiveHourPct
-
-        $out += "${sep}${white}5h${reset} ${fiveHourColor}${fiveHourPct}%${reset}"
-        if ($fiveHourReset) { $out += " ${dim}@${fiveHourReset}${reset}" }
-
-        # ---- 7-day (weekly) ----
-        $sevenDayPct = [math]::Floor([double](Coalesce $parsedUsage.seven_day.utilization 0))
-        $sevenDayResetIso = $parsedUsage.seven_day.resets_at
-        $sevenDayReset = Format-ResetTime $sevenDayResetIso "datetime"
-        $sevenDayColor = Get-UsageColor $sevenDayPct
-
-        $out += "${sep}${white}7d${reset} ${sevenDayColor}${sevenDayPct}%${reset}"
-        if ($sevenDayReset) { $out += " ${dim}@${sevenDayReset}${reset}" }
-
-        $out += Format-ExtraUsage $parsedUsage
-    } catch {}
 }
 
 # ===== Update check (cached, 24h TTL) =====
